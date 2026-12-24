@@ -767,7 +767,7 @@ async fn serve_file(abs: std::path::PathBuf, dl: bool, req: Request) -> Response
         .await
     {
         Ok(r) => r.map(Body::new),
-        Err(e) => return err(500, e),
+        Err(never) => match never {}, // ServeFile turns its own errors into responses
     };
     let hs = resp.headers_mut();
     let safe_name: String = name
