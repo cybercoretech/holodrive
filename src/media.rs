@@ -312,3 +312,42 @@ mod exif_tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[cfg(test)]
+mod zip_tests {
+    use super::zip_items;
+    use std::io::Read;
+
+    #[test]
+    fn downloads_open_with_every_file_intact() {
+        let root = std::env::temp_dir().join(format!("holodrive-zip-{}", std::process::id()));
+        let folder = root.join("Trip");
+        std::fs::create_dir_all(folder.join("empty")).unwrap();
+        let text = "same line over and over\n".repeat(500);
+        std::fs::write(folder.join("notes é.txt"), &text).unwrap();
+        std::fs::write(folder.join("photo.jpg"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::write(folder.join(".secret"), "hidden").unwrap();
+
+        let out = zip_items(std::slice::from_ref(&folder)).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut names: Vec<String> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        names.sort();
+        let mut read = |name: &str| {
+            let mut bytes = Vec::new();
+            zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+
+        assert_eq!(
+            names,
+            ["Trip/", "Trip/empty/", "Trip/notes é.txt", "Trip/photo.jpg"]
+        );
+        assert_eq!(read("Trip/notes é.txt"), text.as_bytes());
+        assert_eq!(read("Trip/photo.jpg"), [0, 159, 146, 150]);
+        std::fs::remove_file(out).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
