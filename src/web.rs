@@ -1546,6 +1546,277 @@ async fn link_upload(
     resp
 }
 
+// ── Samba panel ────────────────────────────────────────────────────────
+
+async fn samba_overview(State(s): State<Shared>) -> Response {
+    let cfg = s.cfg.clone();
+    reply!(blocking(move || Ok(samba::overview(&cfg))))
+}
+
+fn helper_reply(r: Result<(String, Value), String>) -> Result<Value, FsError> {
+    r.map(|(message, data)| json!({ "message": message, "data": data }))
+        .map_err(|e| FsError(422, e))
+}
+
+#[derive(Deserialize)]
+struct ShareBody {
+    name: String,
+    #[serde(default)]
+    original: Option<String>,
+    /// A Holodrive path (`shared/x`) or an absolute path.
+    path: String,
+    #[serde(default)]
+    comment: String,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default = "yes")]
+    browseable: bool,
+    #[serde(default = "yes")]
+    available: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+async fn samba_share(State(s): State<Shared>, Json(b): Json<ShareBody>) -> Response {
+    let cfg = s.cfg.clone();
+    reply!(blocking(move || {
+        let path = if b.path.starts_with('/') {
+            b.path.clone()
+        } else {
+            fsops::resolve(&cfg, &b.path)?
+                .abs
+                .to_string_lossy()
+                .into_owned()
+        };
+        let edit = smbconf::Edit {
+            name: b.name.trim().to_string(),
+            path: path.clone(),
+            comment: b.comment.trim().to_string(),
+            read_only: b.read_only,
+            browseable: b.browseable,
+            available: b.available,
+        };
+        // Dry run against the current file for a quick, friendly error.
+        let current = std::fs::read_to_string("/etc/samba/smb.conf").unwrap_or_default();
+        smbconf::upsert(&current, &edit, b.original.as_deref()).map_err(|e| FsError(400, e))?;
+        let body = json!({
+            "name": edit.name, "original": b.original, "path": path, "comment": edit.comment,
+            "read_only": edit.read_only, "browseable": edit.browseable, "available": edit.available,
+        });
+        helper_reply(samba::helper(&["upsert"], Some(body.to_string())))
+    }))
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+async fn samba_remove(State(_s): State<Shared>, Json(b): Json<NameBody>) -> Response {
+    reply!(blocking(move || {
+        let current = std::fs::read_to_string("/etc/samba/smb.conf").unwrap_or_default();
+        smbconf::remove(&current, &b.name).map_err(|e| FsError(400, e))?;
+        helper_reply(samba::helper(&["remove", &b.name], None))
+    }))
+}
+
+#[derive(Deserialize)]
+struct ActionBody {
+    action: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn samba_action(State(_s): State<Shared>, Json(b): Json<ActionBody>) -> Response {
+    reply!(blocking(move || match b.action.as_str() {
+        "reload" | "restart" => helper_reply(samba::helper(&[&b.action], None)),
+        "close-share" => {
+            smbconf::valid_share_name(&b.name).map_err(|e| FsError(400, e))?;
+            helper_reply(samba::helper(&["close-share", &b.name], None))
+        }
+        _ => Err(FsError(400, "unknown action".into())),
+    }))
+}
+
+async fn samba_backups(State(_s): State<Shared>) -> Response {
+    reply!(blocking(move || helper_reply(samba::helper(
+        &["backups"],
+        None
+    ))))
+}
+
+async fn samba_restore(State(_s): State<Shared>, Json(b): Json<NameBody>) -> Response {
+    reply!(blocking(move || helper_reply(samba::helper(
+        &["restore", &b.name],
+        None
+    ))))
+}
+
+// ── time machine ───────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct SnapQ {
+    path: String,
+    snap: String,
+    #[serde(default)]
+    dl: Option<String>,
+}
+
+async fn snap_timeline(State(s): State<Shared>, Query(q): Query<PathQ>) -> Response {
+    let cfg = s.cfg.clone();
+    reply!(blocking(move || snapshots::timeline(&cfg, &q.path)))
+}
+
+async fn snap_list(State(s): State<Shared>, Query(q): Query<SnapQ>) -> Response {
+    let cfg = s.cfg.clone();
+    reply!(blocking(move || snapshots::list(&cfg, &q.path, &q.snap)))
+}
+
+async fn snap_versions(State(s): State<Shared>, Query(q): Query<PathQ>) -> Response {
+    let cfg = s.cfg.clone();
+    reply!(blocking(move || snapshots::versions(&cfg, &q.path)))
+}
+
+async fn snap_text(State(s): State<Shared>, Query(q): Query<SnapQ>) -> Response {
+    let cfg = s.cfg.clone();
+    reply!(blocking(move || snapshots::read_text(
+        &cfg, &q.path, &q.snap
+    )))
+}
+
+async fn snap_raw(State(s): State<Shared>, Query(q): Query<SnapQ>, req: Request) -> Response {
+    let cfg = s.cfg.clone();
+    let dl = q.dl.is_some();
+    let found = blocking(move || {
+        let p = snapshots::file(&cfg, &q.path, &q.snap)?;
+        if !p.is_file() {
+            return Err(FsError(400, "not a file".into()));
+        }
+        Ok(p)
+    })
+    .await;
+    match found {
+        Ok(p) => serve_file(p, dl, req).await,
+        Err(r) => r,
+    }
+}
+
+async fn snap_thumb(State(s): State<Shared>, Query(q): Query<SnapQ>) -> Response {
+    let cfg = s.cfg.clone();
+    let Ok(_permit) = s.thumbs.acquire().await else {
+        return err(503, "busy");
+    };
+    let made = blocking(move || {
+        let p = snapshots::file(&cfg, &q.path, &q.snap)?;
+        media::thumbnail(&p).ok_or_else(|| FsError(404, "no thumbnail".into()))
+    })
+    .await;
+    match made {
+        Ok(p) => match tokio::fs::read(&p).await {
+            Ok(bytes) => (
+                [
+                    (header::CONTENT_TYPE, "image/jpeg"),
+                    (header::CACHE_CONTROL, "private, max-age=86400"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(e) => err(500, e),
+        },
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreBody {
+    path: String,
+    snap: String,
+    #[serde(default)]
+    replace: bool,
+    #[serde(default)]
+    label: String,
+}
+
+async fn snap_restore(State(s): State<Shared>, Json(b): Json<RestoreBody>) -> Response {
+    let cfg = s.cfg.clone();
+    reply!(blocking(move || snapshots::restore(
+        &cfg, &b.path, &b.snap, b.replace, &b.label
+    )))
+}
+
+async fn samba_conf(State(_s): State<Shared>) -> Response {
+    reply!(blocking(move || {
+        let text = std::fs::read_to_string("/etc/samba/smb.conf")
+            .map_err(|e| FsError(503, format!("/etc/samba/smb.conf: {e}")))?;
+        let rails = smbconf::check_rails(&text);
+        Ok(json!({
+            "text": text,
+            "hash": smbconf::content_hash(&text),
+            "helper": samba::helper_installed(),
+            "warnings": rails.as_ref().ok(),
+            "errors": rails.as_ref().err(),
+        }))
+    }))
+}
+
+#[derive(Deserialize)]
+struct ConfBody {
+    text: String,
+    hash: String,
+    #[serde(default)]
+    accept_warnings: bool,
+}
+
+/// Save the whole file. Errors from the rails come back as a list (400);
+/// warnings need `accept_warnings` (428) so the page can ask first.
+async fn samba_conf_write(State(_s): State<Shared>, Json(b): Json<ConfBody>) -> Response {
+    let checked = tokio::task::spawn_blocking(move || {
+        let home = dirs::home_dir().unwrap_or_default();
+        let outside: Vec<String> = smbconf::share_paths(&b.text)
+            .into_iter()
+            .filter(|(_, p)| {
+                !std::path::Path::new(p).starts_with(&home) || !std::path::Path::new(p).is_dir()
+            })
+            .map(|(sec, p)| {
+                format!(
+                    "[{sec}] path {p}: must be an existing folder inside {}",
+                    home.display()
+                )
+            })
+            .collect();
+        if !outside.is_empty() {
+            return Err((
+                400,
+                json!({ "error": "refused by Holodrive's safety rails", "errors": outside }),
+            ));
+        }
+        match smbconf::check_rails(&b.text) {
+            Err(errors) => Err((
+                400,
+                json!({ "error": "refused by Holodrive's safety rails", "errors": errors }),
+            )),
+            Ok(w) if !w.is_empty() && !b.accept_warnings => {
+                Err((428, json!({ "error": "please confirm", "warnings": w })))
+            }
+            Ok(_) => match samba::helper(&["write", &b.hash], Some(b.text)) {
+                Ok((message, data)) => Ok(json!({ "message": message, "data": data })),
+                Err(e) => Err((422, json!({ "error": e }))),
+            },
+        }
+    })
+    .await;
+    match checked {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err((code, v))) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(v),
+        )
+            .into_response(),
+        Err(e) => err(500, e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2236,276 +2507,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tailnet.status(), StatusCode::UNAUTHORIZED);
-    }
-}
-
-// ── Samba panel ────────────────────────────────────────────────────────
-
-async fn samba_overview(State(s): State<Shared>) -> Response {
-    let cfg = s.cfg.clone();
-    reply!(blocking(move || Ok(samba::overview(&cfg))))
-}
-
-fn helper_reply(r: Result<(String, Value), String>) -> Result<Value, FsError> {
-    r.map(|(message, data)| json!({ "message": message, "data": data }))
-        .map_err(|e| FsError(422, e))
-}
-
-#[derive(Deserialize)]
-struct ShareBody {
-    name: String,
-    #[serde(default)]
-    original: Option<String>,
-    /// A Holodrive path (`shared/x`) or an absolute path.
-    path: String,
-    #[serde(default)]
-    comment: String,
-    #[serde(default)]
-    read_only: bool,
-    #[serde(default = "yes")]
-    browseable: bool,
-    #[serde(default = "yes")]
-    available: bool,
-}
-fn yes() -> bool {
-    true
-}
-
-async fn samba_share(State(s): State<Shared>, Json(b): Json<ShareBody>) -> Response {
-    let cfg = s.cfg.clone();
-    reply!(blocking(move || {
-        let path = if b.path.starts_with('/') {
-            b.path.clone()
-        } else {
-            fsops::resolve(&cfg, &b.path)?
-                .abs
-                .to_string_lossy()
-                .into_owned()
-        };
-        let edit = smbconf::Edit {
-            name: b.name.trim().to_string(),
-            path: path.clone(),
-            comment: b.comment.trim().to_string(),
-            read_only: b.read_only,
-            browseable: b.browseable,
-            available: b.available,
-        };
-        // Dry run against the current file for a quick, friendly error.
-        let current = std::fs::read_to_string("/etc/samba/smb.conf").unwrap_or_default();
-        smbconf::upsert(&current, &edit, b.original.as_deref()).map_err(|e| FsError(400, e))?;
-        let body = json!({
-            "name": edit.name, "original": b.original, "path": path, "comment": edit.comment,
-            "read_only": edit.read_only, "browseable": edit.browseable, "available": edit.available,
-        });
-        helper_reply(samba::helper(&["upsert"], Some(body.to_string())))
-    }))
-}
-
-#[derive(Deserialize)]
-struct NameBody {
-    name: String,
-}
-
-async fn samba_remove(State(_s): State<Shared>, Json(b): Json<NameBody>) -> Response {
-    reply!(blocking(move || {
-        let current = std::fs::read_to_string("/etc/samba/smb.conf").unwrap_or_default();
-        smbconf::remove(&current, &b.name).map_err(|e| FsError(400, e))?;
-        helper_reply(samba::helper(&["remove", &b.name], None))
-    }))
-}
-
-#[derive(Deserialize)]
-struct ActionBody {
-    action: String,
-    #[serde(default)]
-    name: String,
-}
-
-async fn samba_action(State(_s): State<Shared>, Json(b): Json<ActionBody>) -> Response {
-    reply!(blocking(move || match b.action.as_str() {
-        "reload" | "restart" => helper_reply(samba::helper(&[&b.action], None)),
-        "close-share" => {
-            smbconf::valid_share_name(&b.name).map_err(|e| FsError(400, e))?;
-            helper_reply(samba::helper(&["close-share", &b.name], None))
-        }
-        _ => Err(FsError(400, "unknown action".into())),
-    }))
-}
-
-async fn samba_backups(State(_s): State<Shared>) -> Response {
-    reply!(blocking(move || helper_reply(samba::helper(
-        &["backups"],
-        None
-    ))))
-}
-
-async fn samba_restore(State(_s): State<Shared>, Json(b): Json<NameBody>) -> Response {
-    reply!(blocking(move || helper_reply(samba::helper(
-        &["restore", &b.name],
-        None
-    ))))
-}
-
-// ── time machine ───────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-struct SnapQ {
-    path: String,
-    snap: String,
-    #[serde(default)]
-    dl: Option<String>,
-}
-
-async fn snap_timeline(State(s): State<Shared>, Query(q): Query<PathQ>) -> Response {
-    let cfg = s.cfg.clone();
-    reply!(blocking(move || snapshots::timeline(&cfg, &q.path)))
-}
-
-async fn snap_list(State(s): State<Shared>, Query(q): Query<SnapQ>) -> Response {
-    let cfg = s.cfg.clone();
-    reply!(blocking(move || snapshots::list(&cfg, &q.path, &q.snap)))
-}
-
-async fn snap_versions(State(s): State<Shared>, Query(q): Query<PathQ>) -> Response {
-    let cfg = s.cfg.clone();
-    reply!(blocking(move || snapshots::versions(&cfg, &q.path)))
-}
-
-async fn snap_text(State(s): State<Shared>, Query(q): Query<SnapQ>) -> Response {
-    let cfg = s.cfg.clone();
-    reply!(blocking(move || snapshots::read_text(
-        &cfg, &q.path, &q.snap
-    )))
-}
-
-async fn snap_raw(State(s): State<Shared>, Query(q): Query<SnapQ>, req: Request) -> Response {
-    let cfg = s.cfg.clone();
-    let dl = q.dl.is_some();
-    let found = blocking(move || {
-        let p = snapshots::file(&cfg, &q.path, &q.snap)?;
-        if !p.is_file() {
-            return Err(FsError(400, "not a file".into()));
-        }
-        Ok(p)
-    })
-    .await;
-    match found {
-        Ok(p) => serve_file(p, dl, req).await,
-        Err(r) => r,
-    }
-}
-
-async fn snap_thumb(State(s): State<Shared>, Query(q): Query<SnapQ>) -> Response {
-    let cfg = s.cfg.clone();
-    let Ok(_permit) = s.thumbs.acquire().await else {
-        return err(503, "busy");
-    };
-    let made = blocking(move || {
-        let p = snapshots::file(&cfg, &q.path, &q.snap)?;
-        media::thumbnail(&p).ok_or_else(|| FsError(404, "no thumbnail".into()))
-    })
-    .await;
-    match made {
-        Ok(p) => match tokio::fs::read(&p).await {
-            Ok(bytes) => (
-                [
-                    (header::CONTENT_TYPE, "image/jpeg"),
-                    (header::CACHE_CONTROL, "private, max-age=86400"),
-                ],
-                bytes,
-            )
-                .into_response(),
-            Err(e) => err(500, e),
-        },
-        Err(r) => r,
-    }
-}
-
-#[derive(Deserialize)]
-struct RestoreBody {
-    path: String,
-    snap: String,
-    #[serde(default)]
-    replace: bool,
-    #[serde(default)]
-    label: String,
-}
-
-async fn snap_restore(State(s): State<Shared>, Json(b): Json<RestoreBody>) -> Response {
-    let cfg = s.cfg.clone();
-    reply!(blocking(move || snapshots::restore(
-        &cfg, &b.path, &b.snap, b.replace, &b.label
-    )))
-}
-
-async fn samba_conf(State(_s): State<Shared>) -> Response {
-    reply!(blocking(move || {
-        let text = std::fs::read_to_string("/etc/samba/smb.conf")
-            .map_err(|e| FsError(503, format!("/etc/samba/smb.conf: {e}")))?;
-        let rails = smbconf::check_rails(&text);
-        Ok(json!({
-            "text": text,
-            "hash": smbconf::content_hash(&text),
-            "helper": samba::helper_installed(),
-            "warnings": rails.as_ref().ok(),
-            "errors": rails.as_ref().err(),
-        }))
-    }))
-}
-
-#[derive(Deserialize)]
-struct ConfBody {
-    text: String,
-    hash: String,
-    #[serde(default)]
-    accept_warnings: bool,
-}
-
-/// Save the whole file. Errors from the rails come back as a list (400);
-/// warnings need `accept_warnings` (428) so the page can ask first.
-async fn samba_conf_write(State(_s): State<Shared>, Json(b): Json<ConfBody>) -> Response {
-    let checked = tokio::task::spawn_blocking(move || {
-        let home = dirs::home_dir().unwrap_or_default();
-        let outside: Vec<String> = smbconf::share_paths(&b.text)
-            .into_iter()
-            .filter(|(_, p)| {
-                !std::path::Path::new(p).starts_with(&home) || !std::path::Path::new(p).is_dir()
-            })
-            .map(|(sec, p)| {
-                format!(
-                    "[{sec}] path {p}: must be an existing folder inside {}",
-                    home.display()
-                )
-            })
-            .collect();
-        if !outside.is_empty() {
-            return Err((
-                400,
-                json!({ "error": "refused by Holodrive's safety rails", "errors": outside }),
-            ));
-        }
-        match smbconf::check_rails(&b.text) {
-            Err(errors) => Err((
-                400,
-                json!({ "error": "refused by Holodrive's safety rails", "errors": errors }),
-            )),
-            Ok(w) if !w.is_empty() && !b.accept_warnings => {
-                Err((428, json!({ "error": "please confirm", "warnings": w })))
-            }
-            Ok(_) => match samba::helper(&["write", &b.hash], Some(b.text)) {
-                Ok((message, data)) => Ok(json!({ "message": message, "data": data })),
-                Err(e) => Err((422, json!({ "error": e }))),
-            },
-        }
-    })
-    .await;
-    match checked {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err((code, v))) => (
-            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
-            Json(v),
-        )
-            .into_response(),
-        Err(e) => err(500, e),
     }
 }
